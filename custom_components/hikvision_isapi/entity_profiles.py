@@ -27,7 +27,7 @@ from .const import (
     ENTITY_GROUP_SYSTEM_DIAGNOSTICS,
     ENTITY_GROUP_TWO_WAY_AUDIO,
     ENTITY_GROUP_VIDEO_ENCODING,
-    EVENTS,
+    DETECTIONS,
     EVENT_IO,
     PROFILE_ADVANCED,
     PROFILE_BASIC,
@@ -143,14 +143,14 @@ class EntityItemSpec(NamedTuple):
 
 def _detection_item_specs() -> tuple[EntityItemSpec, ...]:
     specs: list[EntityItemSpec] = []
-    for event_id, event_cfg in EVENTS.items():
+    for event_id, spec in DETECTIONS.items():
         if event_id == EVENT_IO:
             continue
         mapped = _DETECTION_EVENT_FEATURES.get(event_id)
         if mapped:
             label, feature_key = mapped
         else:
-            label = str(event_cfg.get("label", event_id))
+            label = spec.name
             feature_key = None
         specs.append(EntityItemSpec(event_id, label, feature_key))
     return tuple(specs)

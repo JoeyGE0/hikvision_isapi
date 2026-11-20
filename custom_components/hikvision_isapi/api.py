@@ -45,6 +45,58 @@ from .video_encoding import (
 _LOGGER = logging.getLogger(__name__)
 
 XML_NS = "{http://www.hikvision.com/ver20/XMLSchema}"
+
+
+def _xml_local_name(tag) -> str:
+    """Element tag without its {namespace}."""
+    return tag.rsplit("}", 1)[-1] if isinstance(tag, str) else ""
+
+
+def _xml_elements(root: ET.Element, name: str) -> list[ET.Element]:
+    """All descendants (and root) with this tag name, in any namespace."""
+    return [el for el in root.iter() if _xml_local_name(el.tag) == name]
+
+
+def _xml_child_text(parent: ET.Element, name: str) -> str:
+    """Stripped text of the first matching descendant, or ''."""
+    for el in _xml_elements(parent, name):
+        if el is not parent and el.text and el.text.strip():
+            return el.text.strip()
+    return ""
+
+
+def _trigger_notifies_center(trigger: ET.Element, *, missing_list_disabled: bool = False) -> bool:
+    """True when the trigger links to Surveillance Center ("center"), i.e. sends HTTP alerts."""
+    if not _xml_elements(trigger, "EventTriggerNotificationList"):
+        return not missing_list_disabled
+    methods = {
+        (el.text or "").strip().lower()
+        for el in _xml_elements(trigger, "notificationMethod")
+    }
+    return "center" in methods
+
+
+def _event_from_trigger(trigger: ET.Element) -> dict | None:
+    """Turn one EventTrigger into _append_event_info kwargs, or None if we don't handle it."""
+    from .const import EVENT_IO, detection_id_for
+
+    event_id = detection_id_for(_xml_child_text(trigger, "eventType"))
+    if event_id is None:
+        return None
+    if event_id == EVENT_IO:
+        port = _xml_child_text(trigger, "inputIOPortID") or _xml_child_text(trigger, "dynInputIOPortID")
+        channel_id, io_port_id = 0, int(port) if port.isdigit() else 0
+    else:
+        channel = _xml_child_text(trigger, "videoInputChannelID") or _xml_child_text(
+            trigger, "dynVideoInputChannelID"
+        )
+        channel_id, io_port_id = (int(channel) if channel.isdigit() else 0), 0
+    return {
+        "event_id": event_id,
+        "channel_id": channel_id,
+        "io_port_id": io_port_id,
+        "disabled": not _trigger_notifies_center(trigger),
+    }
 ISAPI_XML_NS_ALT = "{http://www.isapi.org/ver20/XMLSchema}"
 
 # G.711 telephony audio: 8 kHz mono, 64 kbps → 8000 bytes/s
@@ -452,24 +504,29 @@ FIRMWARE_BLOB_SUFFIXES = (".dav", ".digicap", ".pak", ".bin")
 
 
 class EventMutexError(Exception):
-    """Raised when trying to enable an event that conflicts with another enabled event."""
-    
-    def __init__(self, event_id: str, mutex_issues: list):
-        """Initialize exception."""
-        from .const import EVENTS
+    """A detection can't be turned on because a conflicting one is on."""
+
+    def __init__(self, event_id: str, mutex_issues: list) -> None:
+        from .const import DETECTIONS
+
         self.event_id = event_id
         self.mutex_issues = mutex_issues
-        
+
+        def _name(key: str) -> str:
+            spec = DETECTIONS.get(key)
+            return spec.name if spec else key
+
         if mutex_issues:
-            conflict_event = mutex_issues[0].event_id
-            conflict_channels = mutex_issues[0].channels or []
-            event_label = EVENTS.get(event_id, {}).get("label", event_id)
-            conflict_label = EVENTS.get(conflict_event, {}).get("label", conflict_event)
-            channels_str = ", ".join(map(str, conflict_channels)) if conflict_channels else "unknown"
-            self.message = f"Cannot enable {event_label}. Please disable {conflict_label} on channel(s) {channels_str} first."
+            blocker = mutex_issues[0]
+            where = ", ".join(str(c) for c in blocker.channels) or "unknown"
+            self.message = (
+                f"{_name(event_id)} can't be turned on while {_name(blocker.event_id)} "
+                f"is on (channel {where}). Turn {_name(blocker.event_id)} off first."
+            )
         else:
-            self.message = f"Cannot enable {event_id} - conflicts with another enabled event."
-        
+            self.message = (
+                f"{_name(event_id)} can't be turned on: the camera reports a conflicting detection."
+            )
         super().__init__(self.message)
 
 
@@ -2774,11 +2831,9 @@ class HikvisionISAPI:
             if enabled:
                 if (hasattr(self, 'capabilities') and isinstance(self.capabilities, dict) and 
                     self.capabilities.get("support_event_mutex_checking", False)):
-                    from .const import EVENTS
-                    if EVENTS.get("motiondetection", {}).get("mutex"):
-                        mutex_issues = self.get_event_switch_mutex("motiondetection", self.channel)
-                        if mutex_issues:
-                            raise EventMutexError("motiondetection", mutex_issues)
+                    conflicts = self.get_event_switch_mutex("motiondetection", self.channel)
+                    if conflicts:
+                        raise EventMutexError("motiondetection", conflicts)
 
             # Full GET-modify-PUT required (minimal enabled-only PUT returns 400).
             # Only replace the first <enabled> so nested copies are left alone.
@@ -2966,10 +3021,10 @@ class HikvisionISAPI:
 
     def get_camera_streams(self, channel_id: int) -> list[dict]:
         """Get available streams for a camera channel."""
-        from .const import STREAM_TYPE
+        from .const import STREAM_NAMES
         streams = []
-        
-        for stream_type_id, stream_type_name in STREAM_TYPE.items():
+
+        for stream_type_id, stream_type_name in enumerate(STREAM_NAMES, start=1):
             # Stream ID format: {channel_id}0{stream_type_id} (e.g., 101, 102, 103, 104)
             stream_id = channel_id * 100 + stream_type_id
             try:
@@ -3421,12 +3476,9 @@ class HikvisionISAPI:
             and self.capabilities.get("support_event_mutex_checking", False)
         ):
             return
-        from .const import EVENTS
-
-        if EVENTS.get(event_key, {}).get("mutex"):
-            mutex_issues = self.get_event_switch_mutex(event_key, self.channel)
-            if mutex_issues:
-                raise EventMutexError(event_key, mutex_issues)
+        conflicts = self.get_event_switch_mutex(event_key, self.channel)
+        if conflicts:
+            raise EventMutexError(event_key, conflicts)
 
     def _set_smart_enabled(
         self,
@@ -4104,38 +4156,18 @@ class HikvisionISAPI:
         self, event_id: str, channel_id: int, io_port_id: int = 0
     ) -> list[str]:
         """Candidate GET paths for a single event trigger (G2 often 500s on the bulk list)."""
-        from .const import EVENT_IO, EVENT_TRIGGER_IDS, EVENTS
+        from .const import DETECTIONS, EVENT_IO
 
-        cfg = EVENTS.get(event_id, {})
-        slug = cfg.get("slug", event_id)
+        spec = DETECTIONS.get(event_id)
+        names = list(dict.fromkeys([*(spec.trigger_ids if spec else ()), event_id]))
         if event_id == EVENT_IO and io_port_id > 0:
-            trigger_ids = [
-                f"IO-{io_port_id}",
-                f"io-{io_port_id}",
-                f"{slug}-{io_port_id}",
-            ]
-            paths = [f"/ISAPI/Event/triggers/{tid}" for tid in trigger_ids]
-        else:
-            # Prefer device-native IDs (e.g. VMDHumanVehicle) before HA-facing slug.
-            trigger_ids: list[str] = []
-            for tid in EVENT_TRIGGER_IDS.get(event_id, ()):
-                if tid not in trigger_ids:
-                    trigger_ids.append(tid)
-            for tid in (slug, event_id):
-                if tid and tid not in trigger_ids:
-                    trigger_ids.append(tid)
-            paths = []
-            for tid in trigger_ids:
-                paths.append(f"/ISAPI/Event/triggers/{tid}-{channel_id}")
-                paths.append(f"/ISAPI/Event/triggers/{tid}")
-        # De-duplicate while preserving order
-        seen: set[str] = set()
-        ordered: list[str] = []
-        for path in paths:
-            if path not in seen:
-                seen.add(path)
-                ordered.append(path)
-        return ordered
+            ids = [f"IO-{io_port_id}", f"io-{io_port_id}"] + [f"{n}-{io_port_id}" for n in names[:1]]
+            return [f"/ISAPI/Event/triggers/{tid}" for tid in dict.fromkeys(ids)]
+        paths: list[str] = []
+        for name in names:
+            paths.append(f"/ISAPI/Event/triggers/{name}-{channel_id}")
+            paths.append(f"/ISAPI/Event/triggers/{name}")
+        return list(dict.fromkeys(paths))
 
     def _append_event_info(
         self,
@@ -4145,78 +4177,97 @@ class HikvisionISAPI:
         channel_id: int,
         io_port_id: int = 0,
         disabled: bool = False,
-        is_proxy: bool = False,
     ) -> None:
-        """Append EventInfo if this event/channel is not already present."""
-        from .models import EventInfo
+        """Add a SupportedEvent unless the same event/channel/port is already listed."""
+        from .models import SupportedEvent
 
-        if any(e.id == event_id and e.channel_id == channel_id and e.io_port_id == io_port_id for e in events):
+        key = (event_id, channel_id, io_port_id)
+        if any((e.id, e.channel_id, e.io_port_id) == key for e in events):
             return
-        event_url = self.get_event_url(event_id, channel_id, io_port_id, is_proxy)
         events.append(
-            EventInfo(
+            SupportedEvent(
                 id=event_id,
                 channel_id=channel_id,
                 io_port_id=io_port_id,
                 disabled=disabled,
-                is_proxy=is_proxy,
-                url=event_url,
             )
         )
 
-    def _collect_events_from_channel_capabilities(self, events: list) -> None:
-        """Add events advertised in /ISAPI/Event/channels/capabilities."""
-        from .const import EVENTS, EVENTS_ALTERNATE_ID, EVENT_IO
+    def _input_port_count(self) -> int:
+        caps = getattr(self, "capabilities", None)
+        if isinstance(caps, dict):
+            return max(1, int(caps.get("input_ports", 1) or 1))
+        return 1
+
+    def _collect_events_from_channel_capabilities(
+        self, events: list, *, read_triggers: bool = False
+    ) -> None:
+        """Add events listed per channel in /ISAPI/Event/channels/capabilities.
+
+        Some cameras only list detections (scene change etc.) here. With read_triggers,
+        each new one is confirmed by reading its trigger so the Surveillance Center
+        flag is known; otherwise it is added as enabled.
+        """
+        from .const import EVENT_IO, detection_id_for
 
         try:
-            xml = self._get("/ISAPI/Event/channels/capabilities")
+            root = self._get("/ISAPI/Event/channels/capabilities")
         except Exception as err:
             _LOGGER.debug("Event/channels/capabilities unavailable on %s: %s", self.host, err)
             return
 
-        channel_cap_list = xml.find(f".//{XML_NS}ChannelEventCapList")
-        if channel_cap_list is None:
-            channel_cap_list = xml.find(".//ChannelEventCapList")
-        if channel_cap_list is None:
-            return
-
-        channel_caps = channel_cap_list.findall(f".//{XML_NS}ChannelEventCap")
-        if not channel_caps:
-            channel_caps = channel_cap_list.findall(".//ChannelEventCap")
-
-        for channel_cap in channel_caps:
-            channel_id_elem = channel_cap.find(f".//{XML_NS}channelID")
-            if channel_id_elem is None:
-                channel_id_elem = channel_cap.find(".//channelID")
-            if channel_id_elem is None or not channel_id_elem.text:
+        for cap in _xml_elements(root, "ChannelEventCap"):
+            channel_text = _xml_child_text(cap, "channelID")
+            type_elem = next(iter(_xml_elements(cap, "eventType")), None)
+            if not channel_text.isdigit() or type_elem is None:
                 continue
-            channel_id = int(channel_id_elem.text.strip())
+            channel_id = int(channel_text)
+            offered = type_elem.attrib.get("opt") or type_elem.text or ""
+            for raw in offered.split(","):
+                event_id = detection_id_for(raw)
+                if event_id is None:
+                    continue
+                if not read_triggers:
+                    if event_id == EVENT_IO:
+                        for port in range(1, self._input_port_count() + 1):
+                            self._append_event_info(
+                                events, event_id=EVENT_IO, channel_id=0, io_port_id=port
+                            )
+                    else:
+                        self._append_event_info(events, event_id=event_id, channel_id=channel_id)
+                    continue
+                if any(e.id == event_id and e.channel_id == channel_id for e in events):
+                    continue
+                trigger = self._read_event_trigger(event_id, channel_id)
+                if trigger is None:
+                    continue
+                self._append_event_info(
+                    events,
+                    event_id=event_id,
+                    channel_id=channel_id,
+                    disabled=not _trigger_notifies_center(trigger, missing_list_disabled=True),
+                )
+                _LOGGER.debug(
+                    "Event %s on channel %d found via Event/channels/capabilities",
+                    event_id,
+                    channel_id,
+                )
 
-            event_type_elem = channel_cap.find(f".//{XML_NS}eventType")
-            if event_type_elem is None:
-                event_type_elem = channel_cap.find(".//eventType")
-            if event_type_elem is None:
+    def _read_event_trigger(self, event_id: str, channel_id: int) -> ET.Element | None:
+        """GET the first per-channel trigger path the camera answers, as an EventTrigger element."""
+        for path in self._event_trigger_probe_paths(event_id, channel_id):
+            if not self._test_endpoint_exists(path):
                 continue
-
-            event_types_str = event_type_elem.attrib.get("opt", "") if hasattr(event_type_elem, "attrib") else ""
-            if not event_types_str:
-                event_types_str = event_type_elem.text or ""
-            for event_type in [et.strip() for et in event_types_str.split(",") if et.strip()]:
-                event_id = event_type.lower()
-                if event_id in EVENTS_ALTERNATE_ID:
-                    event_id = EVENTS_ALTERNATE_ID[event_id]
-                if event_id not in EVENTS:
-                    continue
-                if event_id == EVENT_IO:
-                    input_ports = 1
-                    if hasattr(self, "capabilities") and isinstance(self.capabilities, dict):
-                        input_ports = max(1, self.capabilities.get("input_ports", 1))
-                    for port in range(1, input_ports + 1):
-                        self._append_event_info(
-                            events, event_id=EVENT_IO, channel_id=0, io_port_id=port
-                        )
-                    continue
-                self._append_event_info(events, event_id=event_id, channel_id=channel_id)
+            try:
+                root = self._get(path)
+            except Exception:
+                continue
+            if _xml_local_name(root.tag) == "EventTrigger":
+                return root
+            found = next(iter(_xml_elements(root, "EventTrigger")), None)
+            if found is not None:
+                return found
+        return None
 
     def _collect_events_from_detected_features(self, events: list) -> None:
         """Add events implied by detect_features() when the bulk trigger list fails."""
@@ -4259,10 +4310,10 @@ class HikvisionISAPI:
 
     def _collect_events_from_trigger_probes(self, events: list) -> None:
         """Probe individual /ISAPI/Event/triggers/<id> endpoints (works on many G2 models)."""
-        from .const import EVENT_IO, EVENTS
+        from .const import DETECTIONS, EVENT_IO
 
         channel_id = self.channel
-        for event_id in EVENTS:
+        for event_id in DETECTIONS:
             if event_id == EVENT_IO:
                 input_ports = 0
                 if hasattr(self, "capabilities") and isinstance(self.capabilities, dict):
@@ -4328,11 +4379,11 @@ class HikvisionISAPI:
 
     def _events_needing_alarm_linkage(self) -> list[str]:
         """Event IDs worth enabling Surveillance Center for (skip unsupported types)."""
-        from .const import EVENTS
+        from .const import DETECTIONS
 
         ids: set[str] = set()
         for event in getattr(self, "supported_events", None) or []:
-            if event.id in EVENTS:
+            if event.id in DETECTIONS:
                 ids.add(event.id)
 
         feature_map = {
@@ -4358,7 +4409,7 @@ class HikvisionISAPI:
         self, event_ids: list[str] | None = None
     ) -> None:
         """Enable HTTP (Surveillance Center) linkage on event triggers for HA webhooks."""
-        from .const import EVENTS, EVENT_IO
+        from .const import DETECTIONS, EVENT_IO
 
         channel = self.channel
         targets = event_ids if event_ids is not None else self._events_needing_alarm_linkage()
@@ -4370,7 +4421,7 @@ class HikvisionISAPI:
             input_ports = self.capabilities.get("input_ports", 0)
 
         for event_id in targets:
-            if event_id not in EVENTS:
+            if event_id not in DETECTIONS:
                 continue
             if event_id == EVENT_IO:
                 probe_specs = [
@@ -4434,375 +4485,107 @@ class HikvisionISAPI:
                     break
 
     def get_supported_events(self):
-        """Get list of all supported events from Event/triggers API."""
-        from .models import EventInfo
-        from .const import EVENTS, EVENTS_ALTERNATE_ID, EVENT_IO
-        
-        events = []
-        
+        """Detections the camera offers, from /ISAPI/Event/triggers plus per-channel caps."""
+        events: list = []
         try:
-            try:
-                xml = self._get("/ISAPI/Event/triggers")
-            except requests.exceptions.HTTPError as err:
-                status = err.response.status_code if err.response is not None else None
-                if status is not None and status >= 500:
-                    _LOGGER.debug(
-                        "Event/triggers returned HTTP %s on %s; using per-trigger fallback",
-                        status,
-                        self.host,
-                    )
-                    return self._build_supported_events_fallback()
-                raise
-            
-            # Debug: Log root element and first 500 chars of XML
-            _LOGGER.debug("Event/triggers root tag: %s, root attrib: %s", xml.tag, xml.attrib)
-            import xml.etree.ElementTree as ET
-            xml_str = ET.tostring(xml, encoding='unicode')[:500]
-            _LOGGER.debug("Event/triggers XML (first 500 chars): %s", xml_str)
-            
-            # Find EventNotification/EventTriggerList/EventTrigger or EventTriggerList/EventTrigger
-            event_notification = xml.find(f".//{XML_NS}EventNotification")
-            if event_notification is not None:
-                event_trigger_list = event_notification.find(f".//{XML_NS}EventTriggerList")
-            else:
-                event_trigger_list = xml.find(f".//{XML_NS}EventTriggerList")
-            
-            # Also check if root itself is EventTriggerList (some cameras might return it directly)
-            if event_trigger_list is None and xml.tag.endswith("EventTriggerList"):
-                event_trigger_list = xml
-            
-            if event_trigger_list is None:
-                _LOGGER.warning(
-                    "No EventTriggerList found in Event/triggers response on %s (root: %s); using fallback",
+            root = self._get("/ISAPI/Event/triggers")
+        except requests.exceptions.HTTPError as err:
+            status = err.response.status_code if err.response is not None else None
+            if status is not None and status >= 500:
+                _LOGGER.debug(
+                    "Event/triggers returned HTTP %s on %s; using per-trigger fallback",
+                    status,
                     self.host,
-                    xml.tag,
                 )
                 return self._build_supported_events_fallback()
-            
-            event_triggers = event_trigger_list.findall(f".//{XML_NS}EventTrigger")
-            
-            for event_trigger in event_triggers:
-                # Get eventType
-                event_type_elem = event_trigger.find(f".//{XML_NS}eventType")
-                if event_type_elem is None or not event_type_elem.text:
-                    continue
-                
-                event_id = event_type_elem.text.strip().lower()
-                
-                # Handle alternate event type mapping
-                if event_id in EVENTS_ALTERNATE_ID:
-                    event_id = EVENTS_ALTERNATE_ID[event_id]
-                
-                # Skip if not in our supported events
-                if event_id not in EVENTS:
-                    continue
-                
-                # Get channel_id and io_port_id, and detect if proxied
-                channel_id = 0
-                io_port_id = 0
-                is_proxy = False
-                
-                if event_id == EVENT_IO:
-                    # I/O events use inputIOPortID
-                    io_port_elem = event_trigger.find(f".//{XML_NS}inputIOPortID")
-                    if io_port_elem is None or not io_port_elem.text:
-                        io_port_elem = event_trigger.find(f".//{XML_NS}dynInputIOPortID")
-                        # If dynInputIOPortID exists, this is a proxied event
-                        if io_port_elem is not None and io_port_elem.text:
-                            is_proxy = True
-                    if io_port_elem is not None and io_port_elem.text:
-                        io_port_id = int(io_port_elem.text.strip())
-                else:
-                    # Other events use videoInputChannelID
-                    channel_elem = event_trigger.find(f".//{XML_NS}videoInputChannelID")
-                    if channel_elem is None or not channel_elem.text:
-                        channel_elem = event_trigger.find(f".//{XML_NS}dynVideoInputChannelID")
-                        # If dynVideoInputChannelID exists, this is a proxied event
-                        if channel_elem is not None and channel_elem.text:
-                            is_proxy = True
-                    if channel_elem is not None and channel_elem.text:
-                        channel_id = int(channel_elem.text.strip())
-                
-                # Get notification methods to determine if event is disabled
-                notification_list = event_trigger.find(f".//{XML_NS}EventTriggerNotificationList")
-                notifications = []
-                disabled = False
-                if notification_list is not None:
-                    notification_elems = notification_list.findall(f".//{XML_NS}EventTriggerNotification")
-                    for notif in notification_elems:
-                        method_elem = notif.find(f".//{XML_NS}notificationMethod")
-                        if method_elem is not None and method_elem.text:
-                            notifications.append(method_elem.text.strip())
-                    # Event is disabled if "center" (Surveillance Center) is not in notifications
-                    disabled = "center" not in notifications
-                
-                # Build event URL using get_event_url method
-                event_url = self.get_event_url(event_id, channel_id, io_port_id, is_proxy)
-                
-                events.append(EventInfo(
-                    id=event_id,
-                    channel_id=channel_id,
-                    io_port_id=io_port_id,
-                    disabled=disabled,
-                    is_proxy=is_proxy,
-                    url=event_url,
-                ))
-            
-            # Check Event/channels/capabilities for events not in main Event/triggers
-            # This finds events like scenechangedetection that may not appear in the main list
-            # Check for both multi-channel cameras and single-channel cameras
-            is_multi_channel = False
-            if hasattr(self, 'capabilities') and isinstance(self.capabilities, dict):
-                is_multi_channel = self.capabilities.get("is_multi_channel", False)
-            
-            # Always check Event/channels/capabilities to find all supported events
-            # (not just for multi-channel cameras, as some events may only appear here)
-            if True:  # Check for all cameras, not just multi-channel
-                try:
-                    _LOGGER.debug("Checking Event/channels/capabilities for additional events")
-                    xml = self._get("/ISAPI/Event/channels/capabilities")
-                    
-                    # Find ChannelEventCapList
-                    channel_cap_list = xml.find(f".//{XML_NS}ChannelEventCapList")
-                    if channel_cap_list is None:
-                        # Try without namespace
-                        channel_cap_list = xml.find(".//ChannelEventCapList")
-                    
-                    if channel_cap_list is not None:
-                        channel_caps = channel_cap_list.findall(f".//{XML_NS}ChannelEventCap")
-                        if not channel_caps:
-                            # Try without namespace
-                            channel_caps = channel_cap_list.findall(".//ChannelEventCap")
-                        
-                        for channel_cap in channel_caps:
-                            # Get channel ID
-                            channel_id_elem = channel_cap.find(f".//{XML_NS}channelID")
-                            if channel_id_elem is None:
-                                channel_id_elem = channel_cap.find(".//channelID")
-                            if channel_id_elem is None or not channel_id_elem.text:
-                                continue
-                            
-                            channel_id = int(channel_id_elem.text.strip())
-                            
-                            # Get event types (comma-separated in @opt attribute)
-                            event_type_elem = channel_cap.find(f".//{XML_NS}eventType")
-                            if event_type_elem is None:
-                                event_type_elem = channel_cap.find(".//eventType")
-                            
-                            if event_type_elem is None:
-                                continue
-                            
-                            # Get @opt attribute (comma-separated event types)
-                            # In ElementTree, attributes are in .attrib dictionary
-                            event_types_str = event_type_elem.attrib.get("opt", "") if hasattr(event_type_elem, 'attrib') else ""
-                            if not event_types_str:
-                                # Try text content as fallback
-                                event_types_str = event_type_elem.text or ""
-                            
-                            event_types = [et.strip() for et in event_types_str.split(",") if et.strip()]
-                            
-                            for event_type in event_types:
-                                event_id = event_type.lower()
-                                
-                                # Handle alternate event ID mapping
-                                if event_id in EVENTS_ALTERNATE_ID:
-                                    event_id = EVENTS_ALTERNATE_ID[event_id]
-                                
-                                # Skip if not in our supported events
-                                if event_id not in EVENTS:
-                                    continue
-                                
-                                # Skip if event already exists for this channel
-                                if any(e.id == event_id and e.channel_id == channel_id for e in events):
-                                    continue
-                                
-                                # Fetch event trigger for this specific channel
-                                try:
-                                    trigger_xml = None
-                                    for path in self._event_trigger_probe_paths(
-                                        event_id, channel_id
-                                    ):
-                                        if not self._test_endpoint_exists(path):
-                                            continue
-                                        try:
-                                            trigger_xml = self._get(path)
-                                            break
-                                        except Exception:
-                                            continue
-                                    if trigger_xml is None:
-                                        continue
-                                    
-                                    # Find EventTrigger
-                                    event_trigger = trigger_xml.find(f".//{XML_NS}EventTrigger")
-                                    if event_trigger is None:
-                                        event_trigger = trigger_xml.find(".//EventTrigger")
-                                    
-                                    if event_trigger is not None:
-                                        # Parse this event trigger (similar to main loop)
-                                        # Get notification methods
-                                        notification_list = event_trigger.find(f".//{XML_NS}EventTriggerNotificationList")
-                                        notifications = []
-                                        disabled = False
-                                        if notification_list is not None:
-                                            notification_elems = notification_list.findall(f".//{XML_NS}EventTriggerNotification")
-                                            for notif in notification_elems:
-                                                method_elem = notif.find(f".//{XML_NS}notificationMethod")
-                                                if method_elem is not None and method_elem.text:
-                                                    notifications.append(method_elem.text.strip())
-                                        disabled = "center" not in notifications
-                                        
-                                        # Build event URL
-                                        event_url = self.get_event_url(event_id, channel_id, 0, False)  # Multi-channel cameras are direct, not proxied
-                                        
-                                        events.append(EventInfo(
-                                            id=event_id,
-                                            channel_id=channel_id,
-                                            io_port_id=0,
-                                            disabled=disabled,
-                                            is_proxy=False,  # Multi-channel cameras are direct
-                                            url=event_url,
-                                        ))
-                                        _LOGGER.debug("Added event from Event/channels/capabilities: %s for channel %d", event_id, channel_id)
-                                except Exception as e:
-                                    _LOGGER.debug("Failed to get event trigger for %s-%d: %s", event_id, channel_id, e)
-                                    continue
-                except Exception as e:
-                    _LOGGER.warning("Failed to get multi-channel event capabilities: %s", e)
-            
-            _LOGGER.info("Found %d supported events from Event/triggers", len(events))
+            _LOGGER.warning("Failed to read Event/triggers on %s: %s", self.host, err)
             return events
-            
-        except Exception as e:
-            _LOGGER.warning("Failed to get supported events from Event/triggers: %s", e)
+        except Exception as err:
+            _LOGGER.warning("Failed to read Event/triggers on %s: %s", self.host, err)
             return events
 
-    def get_event_url(self, event_id: str, channel_id: int, io_port_id: int, is_proxy: bool) -> str | None:
-        """Get event ISAPI URL based on event type and whether it's proxied.
-        
-        Args:
-            event_id: Event ID (e.g., "motiondetection", "io")
-            channel_id: Channel ID for video events
-            io_port_id: I/O port ID for I/O events
-            is_proxy: True if event comes from camera connected via NVR
-            
-        Returns:
-            Relative ISAPI URL path or None if event not supported
-        """
-        from .const import EVENTS, EVENT_IO, EVENT_BASIC, EVENT_SMART
-        
-        if event_id not in EVENTS:
-            return None
-        
-        event_config = EVENTS[event_id]
-        event_type = event_config.get("type")
-        slug = event_config.get("slug")
-        
-        if event_type == EVENT_BASIC:
-            # Basic events (motion, tamper, video loss)
-            if is_proxy:
-                url = f"ContentMgmt/InputProxy/channels/{channel_id}/video/{slug}"
-            else:
-                url = f"System/Video/inputs/channels/{channel_id}/{slug}"
-        elif event_type == EVENT_IO:
-            # I/O events
-            if is_proxy:
-                url = f"ContentMgmt/IOProxy/{slug}/{io_port_id}"
-            else:
-                url = f"System/IO/{slug}/{io_port_id}"
-        elif event_type == EVENT_SMART:
-            # Smart events (intrusion, line crossing, etc.)
-            url = f"Smart/{slug}/{channel_id}"
-        else:
-            return None
-        
-        return url
+        has_list = _xml_local_name(root.tag) == "EventTriggerList" or any(
+            True for _ in _xml_elements(root, "EventTriggerList")
+        )
+        if not has_list:
+            _LOGGER.warning(
+                "Event/triggers on %s has no EventTriggerList (root %s); using fallback",
+                self.host,
+                _xml_local_name(root.tag),
+            )
+            return self._build_supported_events_fallback()
+
+        for trigger in _xml_elements(root, "EventTrigger"):
+            parsed = _event_from_trigger(trigger)
+            if parsed is not None:
+                self._append_event_info(events, **parsed)
+
+        try:
+            self._collect_events_from_channel_capabilities(events, read_triggers=True)
+        except Exception as err:
+            _LOGGER.warning("Failed to read per-channel event capabilities on %s: %s", self.host, err)
+
+        _LOGGER.info("Found %d supported events from Event/triggers on %s", len(events), self.host)
+        return events
 
     def get_event_switch_mutex(self, event_id: str, channel_id: int) -> list:
-        """Get if event is mutually exclusive with enabled events.
-        
-        Args:
-            event_id: Event ID (e.g., "motiondetection")
-            channel_id: Channel ID for the event
-            
-        Returns:
-            List of MutexIssue objects if conflicts found, empty list otherwise
+        """Detections that block turning event_id on, from System/mutexFunction.
+
+        Only checked for detections marked exclusive. Any failure means "no conflict":
+        the camera will still refuse the PUT if there really is one.
         """
-        from .const import EVENTS, MUTEX_ALTERNATE_ID, EVENTS_ALTERNATE_ID
-        from .models import MutexIssue
-        
-        mutex_issues = []
-        
-        # Check if event has mutex flag
-        if event_id not in EVENTS or not EVENTS[event_id].get("mutex"):
-            return mutex_issues
-        
+        from .const import DETECTIONS, detection_id_for
+        from .models import ExclusiveConflict
+
+        spec = DETECTIONS.get(event_id)
+        if spec is None or not spec.exclusive:
+            return []
+
+        body = {"function": spec.exclusive_check_id or event_id, "channelID": int(channel_id)}
         try:
-            # Use alternate event ID for mutex checking (API uses different IDs)
-            mutex_event_id = event_id
-            if event_id in MUTEX_ALTERNATE_ID:
-                mutex_event_id = MUTEX_ALTERNATE_ID[event_id]
-            
-            # Call mutex function endpoint
-            url = f"http://{self.host}/ISAPI/System/mutexFunction?format=json"
-            data = {"function": mutex_event_id, "channelID": int(channel_id)}
-            
             response = requests.post(
-                url,
+                f"http://{self.host}/ISAPI/System/mutexFunction?format=json",
                 auth=self._auth,
-                json=data,
-                headers={"Content-Type": "application/json"},
+                json=body,
                 verify=self.verify_ssl,
-                timeout=5
+                timeout=5,
             )
-            
-            if response.status_code == 401:
-                raise AuthenticationError(f"Authentication failed - check username and password (401)")
-            elif response.status_code == 403:
-                # 403 might mean mutex checking not supported, return empty list
-                _LOGGER.debug("Mutex checking not available (403) for event %s on channel %d", event_id, channel_id)
-                return mutex_issues
-            elif response.status_code == 404:
-                # 404 means endpoint doesn't exist, return empty list
-                _LOGGER.debug("Mutex checking endpoint not found (404) for event %s on channel %d", event_id, channel_id)
-                return mutex_issues
-            
+        except requests.exceptions.RequestException as err:
+            _LOGGER.debug("mutexFunction request failed for %s ch%s: %s", event_id, channel_id, err)
+            return []
+
+        if response.status_code == 401:
+            raise AuthenticationError("Authentication failed - check username and password (401)")
+        if response.status_code in (403, 404):
+            _LOGGER.debug(
+                "mutexFunction not available on %s (HTTP %s)", self.host, response.status_code
+            )
+            return []
+        try:
             response.raise_for_status()
-            result = response.json()
-            
-            # Parse mutex function list
-            mutex_list = result.get("MutexFunctionList", [])
-            if not isinstance(mutex_list, list):
-                mutex_list = [mutex_list] if mutex_list else []
-            
-            for mutex_item in mutex_list:
-                mutex_event_id = mutex_item.get("mutexFunction", "")
-                if not mutex_event_id:
-                    continue
-                
-                # Map alternate event ID back to standard ID
-                if mutex_event_id in EVENTS_ALTERNATE_ID:
-                    mutex_event_id = EVENTS_ALTERNATE_ID[mutex_event_id]
-                
-                # Get channel IDs (can be a list or single value)
-                channels = mutex_item.get("channelID", [])
-                if not isinstance(channels, list):
-                    channels = [channels] if channels else []
-                
-                mutex_issues.append(
-                    MutexIssue(
-                        event_id=mutex_event_id,
-                        channels=channels,
-                    )
+            payload = response.json()
+        except (requests.exceptions.HTTPError, ValueError) as err:
+            _LOGGER.debug("mutexFunction gave no usable answer for %s: %s", event_id, err)
+            return []
+
+        rows = payload.get("MutexFunctionList") or [] if isinstance(payload, dict) else []
+        if isinstance(rows, dict):
+            rows = [rows]
+        conflicts = []
+        for row in rows:
+            other = (row or {}).get("mutexFunction")
+            if not other:
+                continue
+            channels = row.get("channelID") or []
+            if not isinstance(channels, list):
+                channels = [channels]
+            conflicts.append(
+                ExclusiveConflict(
+                    event_id=detection_id_for(other) or other,
+                    channels=tuple(channels),
                 )
-            
-            return mutex_issues
-            
-        except AuthenticationError:
-            raise
-        except Exception as e:
-            # Log but don't fail - mutex checking is optional
-            _LOGGER.debug("Failed to check event mutex for %s on channel %d: %s", event_id, channel_id, e)
-            return mutex_issues
+            )
+        return conflicts
 
     def get_audio_alarm(self) -> Optional[dict]:
         """Get audio alarm configuration."""

@@ -17,9 +17,9 @@ import requests
 from custom_components.hikvision_isapi import _discover_isapi_capabilities
 from custom_components.hikvision_isapi.api import HikvisionISAPI
 from custom_components.hikvision_isapi.const import ISAPI_BOOT_RETRY_DELAYS
-from custom_components.hikvision_isapi.models import AlertInfo, EventInfo
+from custom_components.hikvision_isapi.models import SupportedEvent
 from custom_components.hikvision_isapi.notifications import (
-    EventNotificationsView,
+    CameraWebhookView,
     _entity_missing_reload_pending,
     _last_entity_missing_reload,
 )
@@ -99,10 +99,10 @@ class TestDiscoveryRetry:
             if call_count["n"] < 3:
                 api.isapi_boot_unstable = True
                 return []
-            from custom_components.hikvision_isapi.models import EventInfo
+            from custom_components.hikvision_isapi.models import SupportedEvent
 
             return [
-                EventInfo(id="motiondetection", channel_id=1, io_port_id=0, disabled=False)
+                SupportedEvent(id="motiondetection", channel_id=1, io_port_id=0, disabled=False)
             ]
 
         api.detect_features = detect_features
@@ -222,7 +222,7 @@ class TestBinarySensorGating:
             "cameras": [{"id": 1, "name": "Driveway", "serial_no": "SN1"}],
             "capabilities": {"is_nvr": False},
             "supported_events": [
-                EventInfo(
+                SupportedEvent(
                     id="motiondetection",
                     channel_id=1,
                     io_port_id=0,
@@ -252,7 +252,7 @@ class TestWebhookSelfHeal:
         _last_entity_missing_reload.clear()
 
     def test_schedules_reload_when_webhook_proves_event_exists(self):
-        view = EventNotificationsView(Mock())
+        view = CameraWebhookView(Mock())
         view.hass = Mock()
         view.hass.async_create_task = Mock()
 
@@ -275,7 +275,7 @@ class TestWebhookSelfHeal:
         view.hass.async_create_task.assert_called_once()
 
     def test_throttles_reload_to_once_per_interval(self):
-        view = EventNotificationsView(Mock())
+        view = CameraWebhookView(Mock())
         view.hass = Mock()
         entry = Mock()
         entry.entry_id = "driveway_entry"
@@ -309,7 +309,7 @@ class TestUserScenarioEndToEnd:
             if attempt["n"] == 1:
                 return []
             return [
-                EventInfo(
+                SupportedEvent(
                     id="motiondetection", channel_id=1, io_port_id=0, disabled=False
                 )
             ]
@@ -332,7 +332,7 @@ class TestUserScenarioEndToEnd:
         assert events[0].channel_id == 1
 
         # If setup still missed entity, webhook self-heal fires reload
-        view = EventNotificationsView(Mock())
+        view = CameraWebhookView(Mock())
         view.hass = Mock()
         view.hass.async_create_task = Mock()
         entry = Mock(entry_id="driveway")
