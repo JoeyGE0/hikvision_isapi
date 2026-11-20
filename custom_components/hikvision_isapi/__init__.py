@@ -32,7 +32,7 @@ from .api import HikvisionISAPI, AuthenticationError
 from .coordinator import HikvisionDataUpdateCoordinator
 from .device_helpers import build_configuration_url, build_primary_device_info
 from .entity_profiles import entry_needs_advanced_profile_heal
-from .notifications import EventNotificationsView
+from .notifications import CameraWebhookView
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -357,7 +357,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry):
 
     # Only register notification view once if multiple instances
     if get_first_instance_unique_id(hass) == entry.unique_id:
-        view = EventNotificationsView(hass)
+        view = CameraWebhookView(hass)
         hass.http.register_view(view)
         _LOGGER.info("=== HIKVISION ISAPI: Registered notification webhook at: %s ===", view.url)
     else:

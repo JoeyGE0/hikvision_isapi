@@ -1,4 +1,5 @@
 """Constants for Hikvision ISAPI integration."""
+from dataclasses import dataclass
 from datetime import timedelta
 from typing import Final
 
@@ -66,134 +67,114 @@ ALARM_SERVER_PATH: Final = "/api/hikvision"
 # Home Assistant event fired when camera events occur
 HIKVISION_EVENT: Final = f"{DOMAIN}_event"
 
-# Event type mappings
-EVENT_BASIC: Final = "basic"
+# Detection id for the camera's alarm inputs. Also used in entity unique_ids.
 EVENT_IO: Final = "io"
-EVENT_SMART: Final = "smart"
 
-EVENTS: Final = {
-    "motiondetection": {
-        "type": EVENT_BASIC,
-        "label": "Motion",
-        "slug": "motionDetection",
-        "device_class": BinarySensorDeviceClass.MOTION,
-        "mutex": True,  # Mutually exclusive with other motion detection types
-    },
-    "tamperdetection": {
-        "type": EVENT_BASIC,
-        "label": "Video Tampering",
-        "slug": "tamperDetection",
-        "device_class": BinarySensorDeviceClass.TAMPER,
-    },
-    "videoloss": {
-        "type": EVENT_BASIC,
-        "label": "Video Loss",
-        "slug": "videoLoss",
-        "device_class": BinarySensorDeviceClass.PROBLEM,
-    },
-    "scenechangedetection": {
-        "type": EVENT_SMART,
-        "label": "Scene Change",
-        "slug": "SceneChangeDetection",
-        "device_class": BinarySensorDeviceClass.TAMPER,
-        "mutex": True,  # Mutually exclusive with other smart events
-    },
-    "fielddetection": {
-        "type": EVENT_SMART,
-        "label": "Intrusion",
-        "slug": "FieldDetection",
-        "device_class": BinarySensorDeviceClass.MOTION,
-        "mutex": True,  # Mutually exclusive with other smart events
-    },
-    "linedetection": {
-        "type": EVENT_SMART,
-        "label": "Line Crossing",
-        "slug": "LineDetection",
-        "device_class": BinarySensorDeviceClass.MOTION,
-        "mutex": True,  # Mutually exclusive with other smart events
-    },
-    "regionentrance": {
-        "type": EVENT_SMART,
-        "label": "Region Entrance",
-        "slug": "regionEntrance",
-        "device_class": BinarySensorDeviceClass.MOTION,
-    },
-    "regionexiting": {
-        "type": EVENT_SMART,
-        "label": "Region Exiting",
-        "slug": "regionExiting",
-        "device_class": BinarySensorDeviceClass.MOTION,
-    },
-    "defocus": {
-        "type": EVENT_SMART,
-        "label": "Defocus",
-        "slug": "DefocusDetection",
-        "device_class": BinarySensorDeviceClass.PROBLEM,
-    },
-    "io": {
-        "type": EVENT_IO,
-        "label": "Alarm Input",
-        "slug": "inputs",
-    },
+
+@dataclass(frozen=True, slots=True)
+class DetectionSpec:
+    """One camera detection we turn into a binary sensor.
+
+    The dict key in DETECTIONS is the eventType the camera reports (lowercase),
+    which is also what entity unique_ids are built from, so keys never change.
+    """
+
+    name: str
+    device_class: BinarySensorDeviceClass | None = None
+    # IDs to try under /ISAPI/Event/triggers/<id>. G2 cameras often reject some.
+    trigger_ids: tuple[str, ...] = ()
+    # Other eventType strings cameras send for this detection.
+    aliases: tuple[str, ...] = ()
+    # Camera only allows one of these at a time; check System/mutexFunction first.
+    exclusive: bool = False
+    # ID the mutexFunction endpoint expects, when it differs from the key.
+    exclusive_check_id: str | None = None
+
+
+DETECTIONS: Final[dict[str, DetectionSpec]] = {
+    "motiondetection": DetectionSpec(
+        name="Motion",
+        device_class=BinarySensorDeviceClass.MOTION,
+        trigger_ids=("VMDHumanVehicle", "VMD", "motionDetection"),
+        aliases=(
+            "vmd", "vmdhuman", "vmdvehicle", "vmdhumanvehicle",
+            "vcahuman", "vcavehicle", "vcahumanvehicle",
+            "humandetection", "human_detection", "pedestrian",
+            "vehicledetection", "vehicle_detection", "thermometry",
+        ),
+        exclusive=True,
+        exclusive_check_id="VMDHumanVehicle",
+    ),
+    "tamperdetection": DetectionSpec(
+        name="Video Tampering",
+        device_class=BinarySensorDeviceClass.TAMPER,
+        trigger_ids=("shelteralarm", "tamperDetection"),
+        aliases=("shelteralarm", "shelter"),
+    ),
+    "videoloss": DetectionSpec(
+        name="Video Loss",
+        device_class=BinarySensorDeviceClass.PROBLEM,
+        trigger_ids=("videoLoss",),
+    ),
+    "scenechangedetection": DetectionSpec(
+        name="Scene Change",
+        device_class=BinarySensorDeviceClass.TAMPER,
+        trigger_ids=("SceneChangeDetection",),
+        exclusive=True,
+    ),
+    "fielddetection": DetectionSpec(
+        name="Intrusion",
+        device_class=BinarySensorDeviceClass.MOTION,
+        trigger_ids=("FieldDetection", "intrusion"),
+        aliases=("intrusion", "intrusiondetection"),
+        exclusive=True,
+    ),
+    "linedetection": DetectionSpec(
+        name="Line Crossing",
+        device_class=BinarySensorDeviceClass.MOTION,
+        trigger_ids=("LineDetection", "linecrossing"),
+        aliases=("linecrossing",),
+        exclusive=True,
+    ),
+    "regionentrance": DetectionSpec(
+        name="Region Entrance",
+        device_class=BinarySensorDeviceClass.MOTION,
+        trigger_ids=("regionEntrance",),
+    ),
+    "regionexiting": DetectionSpec(
+        name="Region Exiting",
+        device_class=BinarySensorDeviceClass.MOTION,
+        trigger_ids=("regionExiting",),
+    ),
+    "defocus": DetectionSpec(
+        name="Defocus",
+        device_class=BinarySensorDeviceClass.PROBLEM,
+        trigger_ids=("DefocusDetection", "defocusdetection"),
+        aliases=("defocusdetection",),
+    ),
+    EVENT_IO: DetectionSpec(name="Alarm Input", trigger_ids=("inputs",)),
 }
 
-# Alternate event IDs (some cameras use different names)
-EVENTS_ALTERNATE_ID: Final = {
-    "vmd": "motiondetection",
-    "vmdhumanvehicle": "motiondetection",
-    "vmdhuman": "motiondetection",
-    "vmdvehicle": "motiondetection",
-    "humandetection": "motiondetection",
-    "human_detection": "motiondetection",
-    "pedestrian": "motiondetection",
-    "vehicledetection": "motiondetection",
-    "vehicle_detection": "motiondetection",
-    "vcahuman": "motiondetection",
-    "vcavehicle": "motiondetection",
-    "vcahumanvehicle": "motiondetection",
-    "thermometry": "motiondetection",
-    "shelteralarm": "tamperdetection",
-    "shelter": "tamperdetection",
-    "VMDHumanVehicle": "motiondetection",
-    "defocusdetection": "defocus",
-    "intrusion": "fielddetection",
-    "intrusiondetection": "fielddetection",
-    "fielddetection": "fielddetection",
-    "linedetection": "linedetection",
-    "linecrossing": "linedetection",
-    "regionentrance": "regionentrance",
-    "regionexiting": "regionexiting",
+_DETECTION_LOOKUP: Final[dict[str, str]] = {
+    name.lower(): key
+    for key, spec in DETECTIONS.items()
+    for name in (key, *spec.aliases)
 }
 
-# Alternate event IDs for mutex checking (API uses different IDs for mutex)
-MUTEX_ALTERNATE_ID: Final = {
-    "motiondetection": "VMDHumanVehicle",
-}
 
-# Device-native /ISAPI/Event/triggers/<id> path IDs (G2 often rejects slug-only names).
-# Tried in order; first HTTP 200 wins. Canonical slug/id are always appended as fallback.
-EVENT_TRIGGER_IDS: Final = {
-    "motiondetection": ("VMDHumanVehicle", "VMD"),
-    "tamperdetection": ("shelteralarm",),
-    "defocus": ("DefocusDetection", "defocusdetection"),
-    "fielddetection": ("FieldDetection", "intrusion"),
-    "linedetection": ("LineDetection", "linecrossing"),
-    "scenechangedetection": ("SceneChangeDetection",),
-    "regionentrance": ("regionEntrance",),
-    "regionexiting": ("regionExiting",),
-}
+def detection_id_for(event_type: str | None) -> str | None:
+    """Our detection key for an eventType string from the camera, or None."""
+    if not event_type:
+        return None
+    return _DETECTION_LOOKUP.get(event_type.strip().lower())
+
 
 # Delays (seconds) before retrying ISAPI discovery when the camera returns transient
 # errors during boot (HTTP 500, timeouts). First attempt is immediate.
 ISAPI_BOOT_RETRY_DELAYS: Final = (20, 40)
 
-# Stream type mappings
-STREAM_TYPE: Final = {
-    1: "Main Stream",
-    2: "Sub-stream",
-    3: "Third Stream",
-    4: "Transcoded Stream",
-}
+# Stream names in /ISAPI/Streaming/channels order: stream id = channel * 100 + index.
+STREAM_NAMES: Final = ("Main Stream", "Sub-stream", "Third Stream", "Transcoded Stream")
 
 # Hikvision MAC address prefixes (OUI) for DHCP discovery
 HIKVISION_MAC_PREFIXES: Final = [

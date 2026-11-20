@@ -9,11 +9,11 @@ from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.entity import DeviceInfo
 from homeassistant.util import slugify
 
-from .const import DOMAIN, ENTITY_GROUP_DETECTIONS, ENTITY_GROUP_ALARM_IO, EVENTS, EVENT_IO
+from .const import DOMAIN, ENTITY_GROUP_DETECTIONS, ENTITY_GROUP_ALARM_IO, DETECTIONS, EVENT_IO
 from .entity_profiles import entity_enabled, entity_group_enabled
 from .api import HikvisionISAPI
 from .coordinator import HikvisionDataUpdateCoordinator
-from .models import EventInfo
+from .models import SupportedEvent
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -71,7 +71,7 @@ async def async_setup_entry(
             camera_model = camera.get("model", device_info.get("model", ""))
             camera_firmware = camera.get("firmware", device_info.get("firmwareVersion", ""))
 
-            for event_id, event_config in EVENTS.items():
+            for event_id in DETECTIONS:
                 if event_id == EVENT_IO:
                     continue
 
@@ -107,7 +107,7 @@ async def async_setup_entry(
                         entry,
                         host,
                         camera_name if is_nvr or len(cameras) > 1 else device_name,
-                        EventInfo(
+                        SupportedEvent(
                             id=event_id,
                             channel_id=channel_id,
                             io_port_id=0,
@@ -133,7 +133,7 @@ async def async_setup_entry(
             if port in existing_ports:
                 continue
             device_io_events.append(
-                EventInfo(id=EVENT_IO, channel_id=0, io_port_id=port, disabled=False)
+                SupportedEvent(id=EVENT_IO, channel_id=0, io_port_id=port, disabled=False)
             )
         for event in device_io_events:
             # I/O events are device-level (channel 0)
@@ -172,7 +172,7 @@ class EventBinarySensor(BinarySensorEntity):
         entry: ConfigEntry,
         host: str,
         device_name: str,
-        event: EventInfo,
+        event: SupportedEvent,
         camera_serial_no: str | None = None,
         camera_model: str | None = None,
         camera_firmware: str | None = None,
@@ -190,15 +190,15 @@ class EventBinarySensor(BinarySensorEntity):
         self._attr_unique_id = event.unique_id  # Store just the identifier, not full entity_id
         
         # Set name using device name + event label (like switches do)
-        event_config = EVENTS.get(event.id, {})
-        event_label = event_config.get("label", event.id.title())
+        spec = DETECTIONS.get(event.id)
+        event_label = spec.name if spec else event.id.title()
         if event.id == EVENT_IO:
             self._attr_name = f"{device_name} Alarm Input {event.io_port_id}"
             self._attr_device_class = None
             self._attr_icon = "mdi:video-input-hdmi"
         else:
             self._attr_name = f"{device_name} {event_label}"
-            self._attr_device_class = event_config.get("device_class")
+            self._attr_device_class = spec.device_class if spec else None
         
         # Set icons based on event type (dynamic based on state)
         if event.id == "videoloss":

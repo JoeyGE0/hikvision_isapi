@@ -1,39 +1,25 @@
-"""Data models for Hikvision ISAPI."""
+"""Small data types shared between the API client and the platforms."""
 from __future__ import annotations
-from dataclasses import dataclass, field
+
+from dataclasses import dataclass
 
 
-@dataclass
-class AlertInfo:
-    """Holds camera event notification info."""
-
-    channel_id: int
-    io_port_id: int = 0
-    event_id: str = ""
-    device_serial_no: str = None
-    mac: str = ""
-    region_id: int = 0
-    detection_target: str = None
-    active_state: str = None  # "active" or "inactive" - indicates if event is starting or ending
-
-
-@dataclass
-class MutexIssue:
-    """Holds mutually exclusive event checking info."""
-
-    event_id: str
-    channels: list = field(default_factory=list)  # List of channel IDs that have conflicting events enabled
-
-
-@dataclass
-class EventInfo:
-    """Holds event info of Hikvision device."""
+@dataclass(slots=True)
+class SupportedEvent:
+    """A detection the camera offers on one channel or alarm input."""
 
     id: str
     channel_id: int
     io_port_id: int = 0
-    unique_id: str = None
-    url: str = None  # URL to fetch the event status (enabled/disabled)
+    # Off in the camera's "Notify Surveillance Center" linkage.
     disabled: bool = False
-    is_proxy: bool = False  # True if the event comes from device connected via NVR
+    # Filled in by binary_sensor when the entity is built.
+    unique_id: str | None = None
 
+
+@dataclass(frozen=True, slots=True)
+class ExclusiveConflict:
+    """Another detection that blocks turning one on (System/mutexFunction)."""
+
+    event_id: str
+    channels: tuple[int, ...] = ()
