@@ -7,6 +7,7 @@ import logging
 import os
 import re
 import tempfile
+import time
 from datetime import timedelta
 from pathlib import Path
 from typing import Any
@@ -422,15 +423,33 @@ async def _async_fetch_firmware_archive_json(
             return {}
 
 
-async def async_get_firmware_archive_bundle(hass: HomeAssistant) -> dict[str, Any]:
-    """Fetch index + live + manual JSON once per HA instance (shared cache)."""
+# Re-fetch the archive at most this often. Matches the coordinator interval so a
+# newly-published firmware shows up on the next poll instead of needing an HA
+# restart. (Previously the bundle was cached for the whole HA lifetime.)
+FIRMWARE_ARCHIVE_CACHE_TTL = UPDATE_INTERVAL.total_seconds()
+
+
+async def async_get_firmware_archive_bundle(
+    hass: HomeAssistant, force_refresh: bool = False
+) -> dict[str, Any]:
+    """Fetch index + live + manual JSON, cached with a TTL and shared across entries.
+
+    Re-fetches when the cache is older than FIRMWARE_ARCHIVE_CACHE_TTL (or when
+    force_refresh is set). A failed fetch keeps the previous bundle rather than
+    caching an empty one, so a transient GitHub blip doesn't wipe known firmware.
+    """
     domain_store = hass.data.setdefault(DOMAIN, {})
     cache = domain_store.setdefault(
         "_firmware_archive_cache",
-        {"lock": asyncio.Lock(), "bundle": None},
+        {"lock": asyncio.Lock(), "bundle": None, "fetched_at": 0.0},
     )
     async with cache["lock"]:
-        if cache["bundle"] is not None:
+        age = time.monotonic() - cache.get("fetched_at", 0.0)
+        if (
+            not force_refresh
+            and cache.get("bundle") is not None
+            and age < FIRMWARE_ARCHIVE_CACHE_TTL
+        ):
             return cache["bundle"]
 
         session = async_get_clientsession(hass)
@@ -441,8 +460,13 @@ async def async_get_firmware_archive_bundle(hass: HomeAssistant) -> dict[str, An
                 hass, FIRMWARES_MANUAL_URL, session
             ),
         }
-        cache["bundle"] = bundle
-        return bundle
+        # Only replace the cache when the index actually loaded; otherwise keep any
+        # previous good bundle so one failed poll doesn't clear update info.
+        if bundle.get("index"):
+            cache["bundle"] = bundle
+            cache["fetched_at"] = time.monotonic()
+            return bundle
+        return cache.get("bundle") or bundle
 
 
 class FirmwareUpdateCoordinator(DataUpdateCoordinator):

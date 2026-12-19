@@ -404,6 +404,13 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry):
     
     await hass.config_entries.async_unload_platforms(entry, _entry_platforms())
     hass.data[DOMAIN].pop(entry.entry_id, None)
+    # Invalidate the shared firmware-archive cache so reloading the integration
+    # forces a fresh fetch (it's keyed under DOMAIN, not the entry, so it would
+    # otherwise survive a reload and keep serving stale firmware info).
+    fw_cache = hass.data.get(DOMAIN, {}).get("_firmware_archive_cache")
+    if fw_cache is not None:
+        fw_cache["bundle"] = None
+        fw_cache["fetched_at"] = 0.0
     return True
 
 
